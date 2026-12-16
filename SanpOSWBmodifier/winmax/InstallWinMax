@@ -1,0 +1,13 @@
+; Installs WinMax into SYS:WBStartup (runs at every boot) and starts it now.
+Copy WinMax SYS:WBStartup/WinMax
+Protect SYS:WBStartup/WinMax +e
+; WBStartup needs an icon to launch a program: borrow the standard program icon
+If EXISTS SYS:Tools/Editor.info
+  Copy SYS:Tools/Editor.info SYS:WBStartup/WinMax.info
+Else
+  If EXISTS SYS:Utilities/MultiView.info
+    Copy SYS:Utilities/MultiView.info SYS:WBStartup/WinMax.info
+  EndIf
+EndIf
+Run >NIL: SYS:WBStartup/WinMax
+Echo "WinMax installed. Turn off: Echo >ENV:SanpOS/NoWinMax"

@@ -1,0 +1,508 @@
+diff --git a/arch/all-native/acpica/acpica_intern.h b/arch/all-native/acpica/acpica_intern.h
+index 226b821d..3d1d6ca1 100644
+--- a/arch/all-native/acpica/acpica_intern.h
++++ b/arch/all-native/acpica/acpica_intern.h
+@@ -34,4 +34,9 @@ struct ACPICABase {
+     UWORD                       ab_Flags;
+ };
+ 
++/* acpios_ec.c */
++void ACPICA_ExecStart(struct ACPICABase *ACPICABase);
++ACPI_STATUS ACPICA_ECSetup(void);
++void ACPICA_ECStartEvents(void);
++
+ #endif //_ACPICA_INTERN_H
+diff --git a/arch/all-native/acpica/acpios_aros.c b/arch/all-native/acpica/acpios_aros.c
+index 9414716e..96b21826 100644
+--- a/arch/all-native/acpica/acpios_aros.c
++++ b/arch/all-native/acpica/acpios_aros.c
+@@ -266,13 +266,7 @@ ACPI_THREAD_ID AcpiOsGetThreadId(void)
+     return tid;
+ }
+ 
+-ACPI_STATUS AcpiOsExecute(ACPI_EXECUTE_TYPE Type, ACPI_OSD_EXEC_CALLBACK Function, void *Context)
+-{
+-    /* TODO: Create a thread */
+-    bug("[ACPI] %s: FIXME!\n", __func__);
+-
+-    return AE_NOT_IMPLEMENTED;
+-}
++/* AcpiOsExecute() lives in acpios_ec.c (worker task) */
+ 
+ void AcpiOsSleep(UINT64 Milliseconds)
+ {
+@@ -1026,6 +1020,20 @@ static int ACPICA_CheckBlacklistedHardware()
+     return FALSE;
+ }
+ 
++static BOOL ACPICA_CmdLineHas(const char *word)
++{
++    struct Library *KernelBase;
++
++    if ((KernelBase = OpenResource("kernel.resource")))
++    {
++        struct TagItem *cmdline = LibFindTagItem(KRN_CmdLine, KrnGetBootInfo());
++
++        if (cmdline && strcasestr((char *)cmdline->ti_Data, word))
++            return TRUE;
++    }
++    return FALSE;
++}
++
+ static int ACPICA_InitTask(struct ACPICABase *ACPICABase)
+ {
+     ACPI_STATUS err;
+@@ -1053,6 +1061,9 @@ static int ACPICA_InitTask(struct ACPICABase *ACPICABase)
+         return FALSE;
+     }
+ 
++    /* worker task for AcpiOsExecute() (GPE methods, EC queries) */
++    ACPICA_ExecStart(ACPICABase);
++
+ /* The following block will only work on native builds */
+ #if (AROS_FLAVOUR & AROS_FLAVOUR_STANDALONE)
+     err = AcpiEnableSubsystem(initlevel);
+@@ -1071,6 +1082,10 @@ static int ACPICA_InitTask(struct ACPICABase *ACPICABase)
+ 
+     D(bug("[ACPI] %s: Tables Initialized\n", __func__));
+ 
++    /* the Embedded Controller must have its OpRegion handler before the objects (_REG/_INI) run */
++    if (!ACPICA_CmdLineHas("noec"))
++        ACPICA_ECSetup();
++
+     err = AcpiInitializeObjects(initlevel);
+     if (ACPI_FAILURE(err)) {
+         bug("[ACPI] %s: AcpiInitializeObjects(0x%02x) returned error %d\n", __func__, initlevel, err);
+@@ -1080,6 +1095,9 @@ static int ACPICA_InitTask(struct ACPICABase *ACPICABase)
+     D(bug("[ACPI] %s: Full initialization complete\n", __func__));
+ 
+     ExecuteOSI("Windows 2009", 0);
++
++    if (ACPICA_CmdLineHas("acpigpe"))
++        ACPICA_ECStartEvents();
+ #endif
+     ACPICABase->ab_Flags |= ACPICAF_FULLINIT;
+ 
+diff --git a/arch/all-native/acpica/acpios_ec.c b/arch/all-native/acpica/acpios_ec.c
+new file mode 100644
+index 00000000..bc2158d3
+--- /dev/null
++++ b/arch/all-native/acpica/acpios_ec.c
+@@ -0,0 +1,405 @@
++/*
++ * Copyright (C) 2026, The AROS Development Team. All rights reserved.
++ *
++ * SanpOS additions to acpica.library:
++ *   1. AcpiOsExecute()      - deferred work (GPE methods, EC queries) run by a worker task
++ *   2. Embedded Controller  - PNP0C09 OpRegion handler (polling), optional GPE event queries
++ *
++ * Kernel command line switches:
++ *   noec     do not install the Embedded Controller handler
++ *   acpigpe  enable the EC GPE (run _Qxx query methods for lid/battery/hotkey events)
++ */
++
++#include <aros/debug.h>
++#include <aros/config.h>
++
++#include <proto/exec.h>
++#include <exec/tasks.h>
++#include <exec/semaphores.h>
++#include <asm/io.h>
++
++#include "acpica_intern.h"
++
++#undef __aros_getbase_ACPICABase
++struct Library *__aros_getbase_ACPICABase(void);
++BOOL __aros_setoffsettable(char *base);
++
++/* ------------------------------------------------------------------ AcpiOsExecute */
++
++#define EXEC_POOL 48
++
++struct ExecItem
++{
++    struct MinNode          ei_Node;
++    ACPI_OSD_EXEC_CALLBACK  ei_Function;
++    void                    *ei_Context;
++};
++
++static struct ExecItem  ExecPool[EXEC_POOL];
++static struct MinList   ExecFree, ExecPending;
++static struct Task      *volatile ExecTask = NULL;
++static struct ACPICABase *ExecBase_;
++
++static void ACPICA_ExecWorker(void)
++{
++    __aros_setoffsettable((char *)ExecBase_);
++
++    for (;;)
++    {
++        struct ExecItem *ei;
++
++        Wait(SIGF_SINGLE);
++
++        for (;;)
++        {
++            ACPI_OSD_EXEC_CALLBACK fn;
++            void *ctx;
++
++            Disable();
++            ei = (struct ExecItem *)RemHead((struct List *)&ExecPending);
++            Enable();
++            if (!ei)
++                break;
++
++            fn = ei->ei_Function;
++            ctx = ei->ei_Context;
++            if (fn)
++                fn(ctx);
++
++            Disable();
++            AddTail((struct List *)&ExecFree, (struct Node *)ei);
++            Enable();
++        }
++    }
++}
++
++void ACPICA_ExecStart(struct ACPICABase *ACPICABase)
++{
++    int i;
++
++    if (ExecTask)
++        return;
++
++    ExecBase_ = ACPICABase;
++    NewList((struct List *)&ExecFree);
++    NewList((struct List *)&ExecPending);
++    for (i = 0; i < EXEC_POOL; i++)
++        AddTail((struct List *)&ExecFree, (struct Node *)&ExecPool[i]);
++
++    ExecTask = NewCreateTask(TASKTAG_NAME, "ACPICA Worker",
++                             TASKTAG_PRI, 60,
++                             TASKTAG_STACKSIZE, 65536,
++#if defined(__AROSEXEC_SMP__)
++                             TASKTAG_AFFINITY, TASKAFFINITY_ANY,
++#endif
++                             TASKTAG_PC, ACPICA_ExecWorker,
++                             TAG_DONE);
++    if (!ExecTask)
++        bug("[ACPI] Failed to start the ACPICA worker task\n");
++}
++
++/* callable from interrupt context: uses a fixed pool, no allocation */
++ACPI_STATUS AcpiOsExecute(ACPI_EXECUTE_TYPE Type, ACPI_OSD_EXEC_CALLBACK Function, void *Context)
++{
++    struct ExecItem *ei;
++    struct Task *t = ExecTask;
++
++    if (!t)
++        return AE_NOT_IMPLEMENTED;
++
++    Disable();
++    ei = (struct ExecItem *)RemHead((struct List *)&ExecFree);
++    if (ei)
++    {
++        ei->ei_Function = Function;
++        ei->ei_Context = Context;
++        AddTail((struct List *)&ExecPending, (struct Node *)ei);
++    }
++    Enable();
++
++    if (!ei)
++        return AE_NO_MEMORY;
++
++    Signal(t, SIGF_SINGLE);
++    return AE_OK;
++}
++
++/* ------------------------------------------------------------------ Embedded Controller */
++
++#define EC_SC_OBF       0x01    /* output buffer full */
++#define EC_SC_IBF       0x02    /* input buffer full  */
++#define EC_SC_SCI       0x20    /* an SCI event is pending (run QR_EC) */
++
++#define EC_CMD_READ     0x80
++#define EC_CMD_WRITE    0x81
++#define EC_CMD_QUERY    0x84
++
++#define EC_SPIN         400000
++
++struct ECDev
++{
++    ACPI_HANDLE             ec_Handle;
++    ACPI_HANDLE             ec_GpeDev;
++    UINT32                  ec_Gpe;
++    UINT16                  ec_Data;
++    UINT16                  ec_Cmd;
++    int                     ec_Ports;
++    BOOL                    ec_GpeValid;
++    BOOL                    ec_Installed;
++    struct SignalSemaphore  ec_Lock;
++};
++
++static struct ECDev EC;
++
++/* wait until (status & mask) == want */
++static BOOL ECWait(UINT8 mask, UINT8 want)
++{
++    ULONG n;
++
++    for (n = 0; n < EC_SPIN; n++)
++    {
++        if ((inb(EC.ec_Cmd) & mask) == want)
++            return TRUE;
++    }
++    return FALSE;
++}
++
++static BOOL ECReadByte(UINT8 addr, UINT8 *val)
++{
++    BOOL ok = FALSE;
++
++    ObtainSemaphore(&EC.ec_Lock);
++    if (ECWait(EC_SC_IBF, 0))
++    {
++        outb(EC_CMD_READ, EC.ec_Cmd);
++        if (ECWait(EC_SC_IBF, 0))
++        {
++            outb(addr, EC.ec_Data);
++            if (ECWait(EC_SC_OBF, EC_SC_OBF))
++            {
++                *val = inb(EC.ec_Data);
++                ok = TRUE;
++            }
++        }
++    }
++    ReleaseSemaphore(&EC.ec_Lock);
++    return ok;
++}
++
++static BOOL ECWriteByte(UINT8 addr, UINT8 val)
++{
++    BOOL ok = FALSE;
++
++    ObtainSemaphore(&EC.ec_Lock);
++    if (ECWait(EC_SC_IBF, 0))
++    {
++        outb(EC_CMD_WRITE, EC.ec_Cmd);
++        if (ECWait(EC_SC_IBF, 0))
++        {
++            outb(addr, EC.ec_Data);
++            if (ECWait(EC_SC_IBF, 0))
++            {
++                outb(val, EC.ec_Data);
++                ok = ECWait(EC_SC_IBF, 0);
++            }
++        }
++    }
++    ReleaseSemaphore(&EC.ec_Lock);
++    return ok;
++}
++
++static BOOL ECQuery(UINT8 *q)
++{
++    BOOL ok = FALSE;
++
++    ObtainSemaphore(&EC.ec_Lock);
++    if (ECWait(EC_SC_IBF, 0))
++    {
++        outb(EC_CMD_QUERY, EC.ec_Cmd);
++        if (ECWait(EC_SC_OBF, EC_SC_OBF))
++        {
++            *q = inb(EC.ec_Data);
++            ok = TRUE;
++        }
++    }
++    ReleaseSemaphore(&EC.ec_Lock);
++    return ok;
++}
++
++/* OpRegion(EmbeddedControl) accessor, called by the AML interpreter */
++static ACPI_STATUS ECSpaceHandler(UINT32 Function, ACPI_PHYSICAL_ADDRESS Address, UINT32 BitWidth,
++                                  UINT64 *Value, void *HandlerContext, void *RegionContext)
++{
++    UINT32 i, bytes = (BitWidth + 7) / 8;
++    UINT64 v = 0;
++
++    if (!Value || bytes == 0 || bytes > 8 || (Address + bytes) > 0x100)
++        return AE_BAD_PARAMETER;
++
++    for (i = 0; i < bytes; i++)
++    {
++        if (Function == ACPI_READ)
++        {
++            UINT8 b;
++            if (!ECReadByte((UINT8)(Address + i), &b))
++                return AE_TIME;
++            v |= ((UINT64)b) << (8 * i);
++        }
++        else
++        {
++            if (!ECWriteByte((UINT8)(Address + i), (UINT8)(*Value >> (8 * i))))
++                return AE_TIME;
++        }
++    }
++
++    if (Function == ACPI_READ)
++        *Value = v;
++
++    return AE_OK;
++}
++
++/* PNP0C09 device found */
++static ACPI_STATUS ECDeviceCb(ACPI_HANDLE Handle, UINT32 Level, void *Context, void **RetVal)
++{
++    if (!EC.ec_Handle)
++        EC.ec_Handle = Handle;
++    return AE_OK;
++}
++
++/* _CRS: first I/O range = data port, second = command/status port */
++static ACPI_STATUS ECResourceCb(ACPI_RESOURCE *Res, void *Context)
++{
++    if (Res->Type == ACPI_RESOURCE_TYPE_IO)
++    {
++        if (EC.ec_Ports == 0)
++            EC.ec_Data = Res->Data.Io.Minimum;
++        else if (EC.ec_Ports == 1)
++            EC.ec_Cmd = Res->Data.Io.Minimum;
++        EC.ec_Ports++;
++    }
++    return AE_OK;
++}
++
++static void ECReadGpe(void)
++{
++    ACPI_BUFFER buf = { ACPI_ALLOCATE_BUFFER, NULL };
++    ACPI_OBJECT *obj;
++
++    if (ACPI_FAILURE(AcpiEvaluateObject(EC.ec_Handle, "_GPE", NULL, &buf)) || !buf.Pointer)
++        return;
++
++    obj = (ACPI_OBJECT *)buf.Pointer;
++    if (obj->Type == ACPI_TYPE_INTEGER)
++    {
++        EC.ec_GpeDev = NULL;
++        EC.ec_Gpe = (UINT32)obj->Integer.Value;
++        EC.ec_GpeValid = TRUE;
++    }
++    else if (obj->Type == ACPI_TYPE_PACKAGE && obj->Package.Count == 2 &&
++             obj->Package.Elements[0].Type == ACPI_TYPE_LOCAL_REFERENCE &&
++             obj->Package.Elements[1].Type == ACPI_TYPE_INTEGER)
++    {
++        EC.ec_GpeDev = obj->Package.Elements[0].Reference.Handle;
++        EC.ec_Gpe = (UINT32)obj->Package.Elements[1].Integer.Value;
++        EC.ec_GpeValid = TRUE;
++    }
++    ACPI_FREE(buf.Pointer);
++}
++
++/* Run before AcpiInitializeObjects(): ACPICA then runs _REG for us. */
++ACPI_STATUS ACPICA_ECSetup(void)
++{
++    ACPI_STATUS err;
++
++    EC.ec_Handle = NULL;
++    EC.ec_Ports = 0;
++    EC.ec_Installed = FALSE;
++    InitSemaphore(&EC.ec_Lock);
++
++    err = AcpiGetDevices("PNP0C09", ECDeviceCb, NULL, NULL);
++    if (ACPI_FAILURE(err) || !EC.ec_Handle)
++    {
++        D(bug("[ACPI:EC] no embedded controller found\n"));
++        return AE_NOT_FOUND;
++    }
++
++    err = AcpiWalkResources(EC.ec_Handle, "_CRS", ECResourceCb, NULL);
++    if (ACPI_FAILURE(err) || EC.ec_Ports < 2 || !EC.ec_Cmd || !EC.ec_Data)
++    {
++        bug("[ACPI:EC] bad _CRS (ports=%d)\n", EC.ec_Ports);
++        EC.ec_Handle = NULL;
++        return AE_BAD_DATA;
++    }
++
++    ECReadGpe();
++
++    err = AcpiInstallAddressSpaceHandler(EC.ec_Handle, ACPI_ADR_SPACE_EC, ECSpaceHandler, NULL, &EC);
++    if (ACPI_FAILURE(err))
++    {
++        bug("[ACPI:EC] cannot install the EmbeddedControl handler (%d)\n", err);
++        EC.ec_Handle = NULL;
++        return err;
++    }
++
++    EC.ec_Installed = TRUE;
++    bug("[ACPI:EC] embedded controller: data 0x%x, cmd 0x%x%s\n", EC.ec_Data, EC.ec_Cmd,
++        EC.ec_GpeValid ? "" : " (no _GPE)");
++    return AE_OK;
++}
++
++/* EC SCI events: ask the EC which event it has (QR_EC) and run the matching _Qxx method. */
++static void ECQueryWork(void *Context)
++{
++    static const char hex[] = "0123456789ABCDEF";
++    int n;
++
++    if (!EC.ec_Installed)
++        return;
++
++    for (n = 0; n < 16; n++)
++    {
++        UINT8 q;
++        char name[5];
++
++        if (!(inb(EC.ec_Cmd) & EC_SC_SCI))
++            break;
++        if (!ECQuery(&q) || q == 0)
++            break;
++
++        name[0] = '_'; name[1] = 'Q'; name[2] = hex[q >> 4]; name[3] = hex[q & 15]; name[4] = 0;
++        AcpiEvaluateObject(EC.ec_Handle, name, NULL, NULL);
++    }
++}
++
++static UINT32 ECGpeHandler(ACPI_HANDLE GpeDevice, UINT32 GpeNumber, void *Context)
++{
++    if (inb(EC.ec_Cmd) & EC_SC_SCI)
++        AcpiOsExecute(OSL_NOTIFY_HANDLER, ECQueryWork, NULL);
++    return ACPI_INTERRUPT_HANDLED;
++}
++
++/* Run after AcpiInitializeObjects() when "acpigpe" is on the kernel command line. */
++void ACPICA_ECStartEvents(void)
++{
++    ACPI_STATUS err;
++
++    if (!EC.ec_Installed || !EC.ec_GpeValid)
++        return;
++
++    err = AcpiInstallGpeHandler(EC.ec_GpeDev, EC.ec_Gpe, ACPI_GPE_EDGE_TRIGGERED, ECGpeHandler, NULL);
++    if (ACPI_FAILURE(err))
++    {
++        bug("[ACPI:EC] cannot install the GPE handler (%d)\n", err);
++        return;
++    }
++    err = AcpiEnableGpe(EC.ec_GpeDev, EC.ec_Gpe);
++    if (ACPI_FAILURE(err))
++    {
++        bug("[ACPI:EC] cannot enable GPE 0x%x (%d)\n", EC.ec_Gpe, err);
++        return;
++    }
++    bug("[ACPI:EC] events enabled (GPE 0x%x)\n", EC.ec_Gpe);
++
++    /* catch an event that was already pending before we listened */
++    AcpiOsExecute(OSL_NOTIFY_HANDLER, ECQueryWork, NULL);
++}
+diff --git a/arch/all-native/acpica/mmakefile.src b/arch/all-native/acpica/mmakefile.src
+index 404af028..e14bd23e 100644
+--- a/arch/all-native/acpica/mmakefile.src
++++ b/arch/all-native/acpica/mmakefile.src
+@@ -69,6 +69,7 @@ ACPICA_SOURCES = \
+ endif
+ 
+ FILES := acpios_aros \
++         acpios_ec \
+          $(ACPICA_SOURCES)
+ 
+ USER_INCLUDES += \

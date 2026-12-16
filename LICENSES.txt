@@ -1,0 +1,32 @@
+SanpOS Modifications on AROS - Licences
+=======================================
+
+1. Everything under  aros/  - AROS Public License 1.1 (APL)
+   These files are AROS source code, or patches and scripts that change AROS source code.
+   Copyright (c) 1995-2026 The AROS Development Team, and the changes by NAZMERTSdev (Matt Ertas).
+   Licence text: licenses/APL-1.1.txt . Changed files are listed in AROS-MODIFICATIONS.txt.
+
+2. SanpOSWBmodifier/  - PolyForm Noncommercial License 1.0.0
+   Required Notice: Copyright (c) 2026 NAZMERTSdev (Matt Ertas)
+   Licence text: SanpOSWBmodifier/LICENSE . Free for noncommercial use, study and changes; not for
+   sale or commercial use without permission. (This is "source-available", not OSI open source.)
+   Exceptions inside that folder:
+     - launcher.c, launcherprefs.c - derived from BoingIconBar (Robert "Phibrizzo" Krajcarz, AROS port
+       by LuKeJerry); APL 1.1, not PolyForm.
+     - os_font.h, qs_font.h, wg_font.h, cf_font.h - Open Sans glyph data, Apache License 2.0,
+       Copyright Steve Matteson / Google (licenses/Apache-2.0.txt, SanpOSWBmodifier/LICENSE-OpenSans.txt).
+
+3. Not covered
+   The AROS programs and libraries these changes run on, and the third-party parts of SanpOS, keep their
+   own licences. The weather widget gets data from wttr.in.
+
+4. No warranty
+   THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT
+   LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+   NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+   WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+   SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+5. Trademarks
+   SanpOS is not an official product of, or endorsed by, the AROS project. "Amiga" is a trademark of its
+   owners; this repository contains no Amiga-owned software.

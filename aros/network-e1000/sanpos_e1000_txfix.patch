@@ -1,0 +1,65 @@
+--- a/workbench/devs/networks/e1000/e1000.c	2026-11-22 15:16:25.569802454 -0800
++++ b/workbench/devs/networks/e1000/e1000.c	2026-11-22 15:16:25.619833587 -0800
+@@ -711,6 +711,25 @@
+     tx_ring->next_to_use = 0;
+     tx_ring->next_to_clean = 0;
+ 
++    /* SanpOS fix: give every Tx descriptor its own frame buffer NOW, in task context, and keep it.
++     * Stock code did AllocMem() per packet in the Tx path and FreeMem() in the interrupt handler;
++     * exec memory is only protected by Forbid(), which does not stop interrupts, so on a busy
++     * link the interrupt-time FreeMem() could corrupt an interrupted allocation (halt / reboot). */
++    {
++        unsigned int k;
++        for (k = 0; k < tx_ring->count; k++)
++        {
++            if ((tx_ring->buffer_info[k].buffer = AllocMem(unit->e1ku_frame_max, MEMF_PUBLIC|MEMF_CLEAR)) == NULL)
++            {
++                while (k-- > 0) { FreeMem(tx_ring->buffer_info[k].buffer, unit->e1ku_frame_max); tx_ring->buffer_info[k].buffer = NULL; }
++                FreeMem(tx_ring->desc, tx_ring->size);
++                FreeMem(tx_ring->buffer_info, size);
++                tx_ring->dma = tx_ring->desc = NULL;
++                return -E1000_ERR_CONFIG;
++            }
++        }
++    }
++
+     return 0;
+ }
+ 
+@@ -836,10 +855,7 @@
+     if (buffer_info->dma) {
+         buffer_info->dma = NULL;
+     }
+-    if (buffer_info->buffer) {
+-        FreeMem(buffer_info->buffer, unit->e1ku_frame_max);
+-        buffer_info->buffer = NULL;
+-    }
++    /* SanpOS fix: the frame buffer is kept for reuse; it is only freed in e1000func_clean_tx_ring() (task context) */
+     /* buffer_info must be completely set up in the transmit path */
+ }
+ 
+@@ -856,6 +872,10 @@
+     for (i = 0; i < tx_ring->count; i++) {
+             buffer_info = &tx_ring->buffer_info[i];
+             e1000func_unmap_and_free_tx_resource(unit, buffer_info);
++            if (buffer_info->buffer) {
++                FreeMem(buffer_info->buffer, unit->e1ku_frame_max);
++                buffer_info->buffer = NULL;
++            }
+     }
+ 
+     size = sizeof(struct e1000_buffer) * tx_ring->count;
+--- a/workbench/devs/networks/e1000/unit.c	2026-11-22 15:16:25.569853789 -0800
++++ b/workbench/devs/networks/e1000/unit.c	2026-11-22 15:16:25.619988092 -0800
+@@ -202,7 +202,10 @@
+ 
+         buffer_info = &tx_ring->buffer_info[i];
+ 
+-        if ((buffer_info->buffer = AllocMem(unit->e1ku_frame_max, MEMF_PUBLIC|MEMF_CLEAR)) != NULL)
++        /* SanpOS fix: the buffer was allocated when the ring was set up; only allocate here as a last resort */
++        if (buffer_info->buffer == NULL)
++            buffer_info->buffer = AllocMem(unit->e1ku_frame_max, MEMF_PUBLIC|MEMF_CLEAR);
++        if (buffer_info->buffer != NULL)
+         {
+             frame = buffer_info->buffer;
+ 

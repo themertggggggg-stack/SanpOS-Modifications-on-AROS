@@ -1,0 +1,39 @@
+SanpOS - changes to AROS code (AROS Public License 1.1, section 3.3)
+===================================================================
+
+SanpOS contains Modifications that are derived, directly or indirectly, from Original Code
+provided by the Initial Developer, The AROS Development Team (https://aros.org).
+Copyright (c) 1995-2026 The AROS Development Team.
+
+These Modifications are made available in Source Code form under the AROS Public License 1.1
+(licenses/APL-1.1.txt) from this repository. Keep it online for at least 12 months after each
+release (APL section 3.2).
+
+Changed AROS files (path in the AROS tree -> folder here):
+
+  rom/task/task_execfuncs.c ............ aros/kernel-task-resource
+  rom/devs/input/input_intern.h ........ aros/input-device
+  rom/intuition/intuition_misc.c ....... aros/intuition-corners
+  rom/intuition/winfx.c (new) .......... aros/intuition-winfx
+  rom/intuition/openwindow.c,
+  rom/intuition/intuition_intern.h ..... aros/intuition-winfx
+  workbench/c/Decoration/windowdecorclass.c ... aros/decoration
+  arch/all-native/acpica/acpica_intern.h,
+  acpios_aros.c, acpios_ec.c (new) ..... aros/acpi-embedded-controller
+  workbench/devs/networks/e1000/e1000.c,
+  unit.c ............................... aros/network-e1000
+  workbench/libs/workbench/openworkbenchobjecta.c ... aros/workbench-library
+  workbench/system/Wanderer/Classes/iconlist.c, icondrawerlist.c, iconvolumelist.c,
+  iconwindow.c, iconwindow_volumelist.c, wanderer.c ... aros/wanderer
+
+  SanpOS Launcher (SanpOSWBmodifier/launcher.c, launcherprefs.c): derived from BoingIconBar by
+  Robert "Phibrizzo" Krajcarz, AROS port by LuKeJerry.
+
+Date of change: 2026 (see the git history of this repository for each file).
+
+Base AROS commit: [fill in: output of  git -C ~/arosbuilds/AROS log -1 --format=%H ]
+
+Rules to keep (APL 1.1):
+  - Do not remove the APL notice (Exhibit A) from any AROS file you changed.
+  - Add a short note of what you changed and when to every changed file.
+  - Publish the source of every changed AROS file under the APL.
